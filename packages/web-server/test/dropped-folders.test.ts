@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
@@ -88,6 +88,34 @@ it("picks a dropped folder only when its first level singles it out", async (t) 
     status: "resolved",
     path: join(home, "f/odd`name"),
   });
+});
+
+it("counts names that only normalize alike as separate entries", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "dropped-folders-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const composed = "\u00e9.txt";
+  const decomposed = "e\u0301.txt";
+  await tree(home, { "two/Accents": [composed, decomposed], "one/Accents": [composed, "x.txt"] });
+  // Normalization-insensitive file systems (APFS by default) keep only one of the two.
+  if ((await readdir(join(home, "two/Accents"))).length !== 2) {
+    t.skip("file system folds Unicode normalization");
+    return;
+  }
+  const signal = new AbortController().signal;
+  const search = {
+    home: () => join(home, "none"),
+    index: async () => ({ paths: [], complete: true }),
+  };
+  const folder = { name: "Accents", children: [composed, decomposed], complete: true };
+  assert.deepEqual(
+    await resolveDroppedFolder({ ...folder, path: join(home, "two/Accents") }, signal, search),
+    { status: "resolved", path: join(home, "two/Accents") },
+  );
+  // Same count, but only one entry with that normalized name.
+  assert.notDeepEqual(
+    await resolveDroppedFolder({ ...folder, path: join(home, "one/Accents") }, signal, search),
+    { status: "resolved", path: join(home, "one/Accents") },
+  );
 });
 
 it("does not call a match unique while same-named folders are unchecked", async (t) => {

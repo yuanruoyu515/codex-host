@@ -94,8 +94,9 @@ export async function resolveDroppedFolder(
   signal: AbortSignal,
   search: DroppedFolderSearch = platformSearch,
 ): Promise<DroppedFolderResolveResult> {
-  // A folder cannot list one name twice; repeats must not pad the entry count.
-  const children = [...new Set(folder.children.map(nfc))];
+  // A folder cannot hold one name twice, so a repeat must not pad the entry
+  // count. Two names that only normalize alike are two real entries.
+  const children = [...new Set(folder.children)].map(nfc);
   const want = { ...folder, name: nfc(folder.name), children };
   if (folder.path !== undefined && (await shellPathHolds(folder.path, want)))
     return { status: "resolved", path: folder.path };
@@ -201,19 +202,24 @@ async function verify(path: string, folder: Folder): Promise<Match | "unverifiab
     // Gone or not a folder is a mismatch; permission or I/O failures leave it unknown.
     return isAbsent(error) ? undefined : "unverifiable";
   }
-  const present = new Set<string>();
+  // Normalized names with their counts: one NFC name can stand for several real entries.
+  const present = new Map<string, number>();
+  let read = 0;
   let counted = 0;
   try {
     for await (const entry of directory) {
-      if (present.size >= MAX_CANDIDATE_ENTRIES) return "unverifiable";
+      if (read >= MAX_CANDIDATE_ENTRIES) return "unverifiable";
+      read += 1;
       const name = nfc(entry.name);
-      present.add(name);
+      present.set(name, (present.get(name) ?? 0) + 1);
       if (!METADATA_ENTRIES.has(name)) counted += 1;
     }
   } catch {
     return "unverifiable";
   }
-  if (!folder.children.every((child) => present.has(child))) return undefined;
+  const wanted = new Map<string, number>();
+  for (const child of folder.children) wanted.set(child, (wanted.get(child) ?? 0) + 1);
+  for (const [name, count] of wanted) if ((present.get(name) ?? 0) < count) return undefined;
   const reported = folder.children.filter((child) => !METADATA_ENTRIES.has(child)).length;
   if (reported === 0 && counted > 0) return undefined;
   let mtimeMs: number;
