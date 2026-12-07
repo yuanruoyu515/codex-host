@@ -22,6 +22,16 @@ struct ShellRecord {
     started_at_micros: u64,
     executable: PathBuf,
     version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_token: Option<String>,
+}
+
+/// The token a LaunchServices launch passed this shell, copied into its
+/// instance and ready records so that launch can recognize it.
+pub(crate) fn launch_token() -> Option<String> {
+    std::env::var("CODEXHOST_SHELL_LAUNCH_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty() && token.len() <= 64)
 }
 
 pub(crate) struct ShellReady {
@@ -39,6 +49,7 @@ impl ShellReady {
                 started_at_micros: process.started_at_micros,
                 executable: process.executable,
                 version: env!("CARGO_PKG_VERSION").into(),
+                launch_token: launch_token(),
             },
         )
     }

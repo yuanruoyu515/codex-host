@@ -32,6 +32,8 @@ struct InstanceRecord {
     started_at_micros: u64,
     port: u16,
     nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_token: Option<String>,
 }
 
 impl InstanceRecord {
@@ -227,6 +229,7 @@ fn start_primary(
         started_at_micros: process.started_at_micros,
         port: address.port(),
         nonce: random_nonce()?,
+        launch_token: crate::readiness::launch_token(),
     };
     let record_path = data_dir.join(RECORD_FILE);
     write_record(&record_path, &record)?;
@@ -759,6 +762,7 @@ mod tests {
             started_at_micros: stale_started,
             port: 9,
             nonce: "0".repeat(64),
+            launch_token: None,
         };
         write_record(&normalized.join(RECORD_FILE), &stale).unwrap();
 
@@ -788,6 +792,7 @@ mod tests {
             started_at_micros: current.started_at_micros,
             port: 1,
             nonce: "0".repeat(64),
+            launch_token: None,
         };
         let path = data_dir.join(RECORD_FILE);
         write_record(&path, &record).unwrap();

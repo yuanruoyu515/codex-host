@@ -19,6 +19,10 @@ use crate::{DATA_DIRECTORY_ENV, LAUNCHER_EXECUTABLE_ENV};
 const READY: &str = "desktop-shell-ready.json";
 const STOP_GRACE: Duration = Duration::from_secs(3);
 const STOP_POLL: Duration = Duration::from_millis(25);
+/// A per-launch token the shell copies into its instance and ready records, so
+/// the launcher can tell the shell it started from one the user started.
+#[cfg(target_os = "macos")]
+const LAUNCH_TOKEN_ENV: &str = "CODEXHOST_SHELL_LAUNCH_TOKEN";
 
 #[derive(Deserialize, Serialize)]
 struct ReadyOwner {
@@ -26,6 +30,8 @@ struct ReadyOwner {
     started_at_micros: u64,
     executable: PathBuf,
     version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_token: Option<String>,
 }
 
 fn spawn_command(shell: &Path, data: &Path, onboarding: bool) -> Result<Command, Box<dyn Error>> {
@@ -82,12 +88,15 @@ fn launch_services_command(
     bundle: &Path,
     data: &Path,
     onboarding: bool,
+    token: &str,
 ) -> Result<Command, Box<dyn Error>> {
     let mut command = Command::new("/usr/bin/open");
     // -n keeps the old semantics of starting a new shell process, which hands off
     // to a running instance itself; -g leaves activation to the shell.
     command.args(["-n", "-g", "-a"]).arg(bundle);
-    for (key, value) in shell_environment(data)? {
+    let mut environment = shell_environment(data)?;
+    environment.push((LAUNCH_TOKEN_ENV.into(), token.into()));
+    for (key, value) in environment {
         let mut assignment = key;
         assignment.push("=");
         assignment.push(value);
@@ -105,7 +114,7 @@ enum StartedShell {
     Child(Child),
     #[cfg(target_os = "macos")]
     LaunchServices {
-        started_after_micros: u64,
+        token: String,
     },
 }
 
@@ -122,8 +131,8 @@ impl StartedShell {
 fn start(shell: &Path, data: &Path, onboarding: bool) -> Result<StartedShell, Box<dyn Error>> {
     #[cfg(target_os = "macos")]
     if let Some(bundle) = app_bundle(shell) {
-        let started_after_micros = now_micros();
-        let output = launch_services_command(bundle, data, onboarding)?.output()?;
+        let token = crate::runtime_instance::random_nonce()?;
+        let output = launch_services_command(bundle, data, onboarding, &token)?.output()?;
         if !output.status.success() {
             return Err(format!(
                 "LaunchServices could not open the desktop shell ({}): {}",
@@ -132,22 +141,11 @@ fn start(shell: &Path, data: &Path, onboarding: bool) -> Result<StartedShell, Bo
             )
             .into());
         }
-        return Ok(StartedShell::LaunchServices {
-            started_after_micros,
-        });
+        return Ok(StartedShell::LaunchServices { token });
     }
     Ok(StartedShell::Child(
         spawn_command(shell, data, onboarding)?.spawn()?,
     ))
-}
-
-#[cfg(target_os = "macos")]
-fn now_micros() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
-        })
 }
 
 pub fn spawn(shell: &Path, data: &Path, onboarding: bool) -> Result<(), Box<dyn Error>> {
@@ -169,8 +167,8 @@ pub fn spawn_for_update(shell: &Path, data: &Path) -> Result<(), Box<dyn Error>>
         if read_record(&data.join(READY))?
             .as_deref()
             .and_then(live_record)
-            .is_some_and(|(owner, executable)| {
-                is_started_shell(&started, shell, owner, &executable)
+            .is_some_and(|(owner, record)| {
+                is_started_shell(&started, owner, record.launch_token.as_deref())
             })
         {
             return Ok(());
@@ -181,13 +179,10 @@ pub fn spawn_for_update(shell: &Path, data: &Path) -> Result<(), Box<dyn Error>>
                 let _ = child.wait();
             }
             #[cfg(target_os = "macos")]
-            if let StartedShell::LaunchServices {
-                started_after_micros,
-            } = started
-            {
+            if let StartedShell::LaunchServices { token } = &started {
                 // A shell that holds the single-instance lock but never became ready
                 // would absorb every later launch; stop the one this launch started.
-                let _ = stop_launched_instance(data, shell, started_after_micros);
+                let _ = stop_launched_instance(data, shell, token);
             }
             return Err("Desktop shell did not publish its ready record".into());
         }
@@ -197,22 +192,25 @@ pub fn spawn_for_update(shell: &Path, data: &Path) -> Result<(), Box<dyn Error>>
 
 fn is_started_shell(
     started: &StartedShell,
-    shell: &Path,
     owner: ProcessIdentity,
-    executable: &Path,
+    record_token: Option<&str>,
 ) -> bool {
     match started {
         StartedShell::Child(child) => {
-            let _ = (shell, executable);
+            let _ = record_token;
             owner.id == child.id()
         }
-        // LaunchServices does not report the PID; a live shell from this
-        // installation that started after the launch request is the new one.
+        // LaunchServices does not report the PID; only the shell given this
+        // launch's token is ours, never one the user started from the Dock.
         #[cfg(target_os = "macos")]
-        StartedShell::LaunchServices {
-            started_after_micros,
-        } => owner.started_at_micros >= *started_after_micros && same_file(executable, shell),
+        StartedShell::LaunchServices { token } => has_launch_token(record_token, token),
     }
+}
+
+/// A record without the token, or with another launch's token, is not ours.
+#[cfg(target_os = "macos")]
+fn has_launch_token(record_token: Option<&str>, token: &str) -> bool {
+    record_token == Some(token)
 }
 
 /// The shell writes this record when it takes the single-instance lock, before
@@ -225,21 +223,19 @@ const INSTANCE: &str = "desktop-shell-instance.json";
 struct InstanceOwner {
     pid: u32,
     started_at_micros: u64,
+    #[serde(default)]
+    launch_token: Option<String>,
 }
 
 /// Stops the lock-holding shell only when it is the one this launch started:
-/// live, started after the launch request, and running this shell executable.
+/// live, carrying this launch's token, and running this shell executable.
 #[cfg(target_os = "macos")]
-fn stop_launched_instance(
-    data: &Path,
-    shell: &Path,
-    started_after_micros: u64,
-) -> Result<(), Box<dyn Error>> {
+fn stop_launched_instance(data: &Path, shell: &Path, token: &str) -> Result<(), Box<dyn Error>> {
     let Some(bytes) = read_record(&data.join(INSTANCE))? else {
         return Ok(());
     };
     let record: InstanceOwner = serde_json::from_slice(&bytes)?;
-    if record.started_at_micros < started_after_micros {
+    if !has_launch_token(record.launch_token.as_deref(), token) {
         return Ok(());
     }
     let Ok(process) = codexhost_platform::process_snapshot(record.pid) else {
@@ -303,9 +299,9 @@ fn live_owner(bytes: &[u8]) -> Option<ProcessIdentity> {
     live_record(bytes).map(|(owner, _)| owner)
 }
 
-fn live_record(bytes: &[u8]) -> Option<(ProcessIdentity, PathBuf)> {
+fn live_record(bytes: &[u8]) -> Option<(ProcessIdentity, ReadyOwner)> {
     let record = serde_json::from_slice::<ReadyOwner>(bytes).ok()?;
-    process_instance(record.pid, record.started_at_micros).map(|owner| (owner, record.executable))
+    process_instance(record.pid, record.started_at_micros).map(|owner| (owner, record))
 }
 
 pub fn running(data: &Path) -> std::io::Result<bool> {
@@ -406,6 +402,7 @@ mod tests {
             started_at_micros: shell_identity.started_at_micros,
             executable: shell_identity.executable,
             version: "0.24.0".into(),
+            launch_token: None,
         };
         let path = data.join(READY);
         fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -434,7 +431,8 @@ mod tests {
             None
         );
 
-        let command = launch_services_command(bundle, Path::new("/tmp/data"), true).unwrap();
+        let command =
+            launch_services_command(bundle, Path::new("/tmp/data"), true, "token").unwrap();
         assert_eq!(command.get_program(), "/usr/bin/open");
         let args = command
             .get_args()
@@ -448,7 +446,38 @@ mod tests {
         assert!(args.windows(2).any(|pair| {
             pair[0] == "--env" && pair[1].starts_with("CODEXHOST_LAUNCHER_EXECUTABLE=/")
         }));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--env", "CODEXHOST_SHELL_LAUNCH_TOKEN=token"])
+        );
         assert_eq!(&args[args.len() - 2..], ["--args", "--onboarding"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launch_services_ready_check_accepts_only_this_launchs_token() {
+        let started = StartedShell::LaunchServices {
+            token: "ours".into(),
+        };
+        let current = codexhost_platform::process_identity(std::process::id()).unwrap();
+        let ready = |token: Option<&str>| {
+            let mut record = json!({
+                "pid": current.id,
+                "started_at_micros": current.started_at_micros,
+                "executable": std::env::current_exe().unwrap(),
+                "version": "0.37.2",
+            });
+            if let Some(token) = token {
+                record["launch_token"] = token.into();
+            }
+            let (owner, record) = live_record(record.to_string().as_bytes()).unwrap();
+            is_started_shell(&started, owner, record.launch_token.as_deref())
+        };
+
+        // A Dock launch has no token; another request has its own.
+        assert!(!ready(None));
+        assert!(!ready(Some("theirs")));
+        assert!(ready(Some("ours")));
     }
 
     #[cfg(target_os = "macos")]
@@ -460,25 +489,31 @@ mod tests {
         let shell = Path::new("/bin/sleep");
         let mut process = Command::new(shell).arg("30").spawn().unwrap();
         let identity = codexhost_platform::process_identity(process.id()).unwrap();
-        fs::write(
-            data.join(INSTANCE),
-            json!({
+        let write_instance = |token: Option<&str>| {
+            let mut record = json!({
                 "pid": identity.id,
                 "started_at_micros": identity.started_at_micros,
                 "port": 1,
                 "nonce": "0".repeat(64),
-            })
-            .to_string(),
-        )
-        .unwrap();
+            });
+            if let Some(token) = token {
+                record["launch_token"] = token.into();
+            }
+            fs::write(data.join(INSTANCE), record.to_string()).unwrap();
+        };
         let reaper = thread::spawn(move || process.wait().unwrap());
 
-        // Started before this launch, or a different executable: left alone.
-        stop_launched_instance(&data, shell, identity.started_at_micros + 1).unwrap();
-        stop_launched_instance(&data, Path::new("/bin/cat"), 0).unwrap();
+        // A Dock launch without a token, another request's token, or another
+        // executable: left alone, even though it started after this request.
+        write_instance(None);
+        stop_launched_instance(&data, shell, "ours").unwrap();
+        write_instance(Some("theirs"));
+        stop_launched_instance(&data, shell, "ours").unwrap();
+        write_instance(Some("ours"));
+        stop_launched_instance(&data, Path::new("/bin/cat"), "ours").unwrap();
         assert!(process_instance(identity.id, identity.started_at_micros).is_some());
 
-        stop_launched_instance(&data, shell, identity.started_at_micros).unwrap();
+        stop_launched_instance(&data, shell, "ours").unwrap();
         assert!(!reaper.join().unwrap().success());
         fs::remove_dir_all(data).unwrap();
     }
